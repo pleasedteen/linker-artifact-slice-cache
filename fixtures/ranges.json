@@ -1,0 +1,74 @@
+{
+  "sample-artifact-256k.bin": {
+    "fingerprint": "b13a122e0fd2833ae6ae562a78567220970c905387626ab0a5861f7d27702229",
+    "size": 262144,
+    "ranges": [
+      {
+        "offset": 0,
+        "length": 4096,
+        "label": "first-4k",
+        "sha256": "2471209be38828b6f07ca026f43fa3770fcb8e35a442f4f2a1d629f65f87debc"
+      },
+      {
+        "offset": 131071,
+        "length": 4096,
+        "label": "cross-128k-boundary",
+        "sha256": "d05efd245d6f32600412eb7cd9ad58d06f288ad3e41a6e9c009e2dbfe3af81e3"
+      },
+      {
+        "offset": 258048,
+        "length": 4096,
+        "label": "last-4k",
+        "sha256": "4ff32c0748672e3ee5dc3bee038dc2fd2c928d6f4dcf342e6248d5263343ad82"
+      }
+    ]
+  },
+  "sample-artifact-512k.bin": {
+    "fingerprint": "8b48549163c8b2333f04c01e3ccb7b114180eebec030b1b7ac3529c6f5027461",
+    "size": 524288,
+    "ranges": [
+      {
+        "offset": 0,
+        "length": 4096,
+        "label": "first-4k",
+        "sha256": "50a9a8c4eebd089463261492dcc7bc6f39679ef0b880ef147777b4b4f066abe3"
+      },
+      {
+        "offset": 131071,
+        "length": 4096,
+        "label": "cross-128k-boundary",
+        "sha256": "37e2084b25d6bf4f9d251f5b4bc7e60f4006930c154fc6ca12df63c74d7c09bd"
+      },
+      {
+        "offset": 520192,
+        "length": 4096,
+        "label": "last-4k",
+        "sha256": "1b1963cdac46cddc37a9f90377119278dd802080297fbbec80a9eaa6a8cd6976"
+      }
+    ]
+  },
+  "sample-artifact-1m.bin": {
+    "fingerprint": "5f5aca12c7773c0ecffe661b18d26c8536a94ea1fbb9a6a50b7ce54a15e11be2",
+    "size": 1048576,
+    "ranges": [
+      {
+        "offset": 0,
+        "length": 4096,
+        "label": "first-4k",
+        "sha256": "b58578d7ef8fa7ec9faf3a25ae166f33d6f10970d3e4443485b4f4403e89e744"
+      },
+      {
+        "offset": 131071,
+        "length": 4096,
+        "label": "cross-128k-boundary",
+        "sha256": "28e878723ce1d15e4e181760f9c73efb6d078c441eb3470433030c0fb1dc2bb2"
+      },
+      {
+        "offset": 1044480,
+        "length": 4096,
+        "label": "last-4k",
+        "sha256": "2583d7eec46cef6bb7cb380468c7c421364d3c749645050c2554120ed77a545c"
+      }
+    ]
+  }
+}
