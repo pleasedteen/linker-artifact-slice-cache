@@ -1,6 +1,8 @@
 import { rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { CachePaths } from './paths.ts';
+import { withLock } from './lock.ts';
+import { segmentGeneration } from './access.ts';
 import {
   listDirectories,
   listFiles,
@@ -13,6 +15,7 @@ import type {
   EvictionReport,
   EvictedSegmentInfo,
   Manifest,
+  SegmentMeta,
 } from './types.ts';
 
 const HEX_FINGERPRINT = /^[a-f0-9]{64}$/;
@@ -92,10 +95,27 @@ export async function listReclaimableSegments(paths: CachePaths): Promise<Segmen
       const info = await stat(dataPath).catch(() => null);
       if (!info) continue;
 
+      const metaPath = paths.segmentMetaFile(fingerprint, segment.seq);
+      const meta = await readJsonFile<SegmentMeta>(metaPath).catch(() => null);
+      const currentGeneration = meta ? segmentGeneration(meta) : null;
+
       const access = await readJsonFile<AccessRecord>(paths.accessFile(fingerprint, segment.seq)).catch(
         () => null,
       );
-      const lastReadAt = access && Number.isFinite(access.lastReadAt) ? access.lastReadAt : null;
+      // Heat only counts when the access record belongs to the segment instance
+      // currently on disk. A late write-back from an earlier incarnation (the
+      // segment was reclaimed and re-published) is ignored: the restored
+      // segment is still "never successfully read" in this incarnation.
+      const recordGeneration = access?.generation ?? null;
+      const generationMatches =
+        currentGeneration !== null
+          ? recordGeneration === currentGeneration
+          : recordGeneration === null;
+      const hasSuccessfulRead =
+        access !== null &&
+        generationMatches &&
+        Number.isFinite(access.lastReadAt);
+      const lastReadAt = hasSuccessfulRead ? (access.lastReadAt as number) : null;
       candidates.push({
         fingerprint,
         seq: segment.seq,
@@ -103,7 +123,7 @@ export async function listReclaimableSegments(paths: CachePaths): Promise<Segmen
         lastReadAt,
         reason: lastReadAt === null ? 'never-read' : 'oldest-read',
         dataPath,
-        metaPath: paths.segmentMetaFile(fingerprint, segment.seq),
+        metaPath,
         accessPath: paths.accessFile(fingerprint, segment.seq),
       });
     }
@@ -123,22 +143,34 @@ export async function evictSegmentsForBytes(
   };
   if (requestedBytes <= 0) return report;
 
-  const candidates = await listReclaimableSegments(paths);
-  for (const candidate of candidates) {
-    if (report.freedBytes >= requestedBytes) break;
-    await rm(candidate.dataPath, { force: true });
-    await rm(candidate.metaPath, { force: true });
-    await rm(candidate.accessPath, { force: true });
-    report.evicted.push({
-      fingerprint: candidate.fingerprint,
-      seq: candidate.seq,
-      bytes: candidate.bytes,
-      lastReadAt: candidate.lastReadAt,
-      reason: candidate.reason,
-    });
-    report.freedBytes += candidate.bytes;
-  }
-  return report;
+  // Hold the access mutex across the whole scan-and-delete decision so a
+  // cross-segment read's batch of heat updates is visible to reclamation as
+  // one unit: either every covered segment has its new successful-read time
+  // when the order is computed, or none of the batch is. Access write-backs
+  // take the same lock for their batch commit.
+  return withLock(
+    paths,
+    'access',
+    async () => {
+      const candidates = await listReclaimableSegments(paths);
+      for (const candidate of candidates) {
+        if (report.freedBytes >= requestedBytes) break;
+        await rm(candidate.dataPath, { force: true });
+        await rm(candidate.metaPath, { force: true });
+        await rm(candidate.accessPath, { force: true });
+        report.evicted.push({
+          fingerprint: candidate.fingerprint,
+          seq: candidate.seq,
+          bytes: candidate.bytes,
+          lastReadAt: candidate.lastReadAt,
+          reason: candidate.reason,
+        });
+        report.freedBytes += candidate.bytes;
+      }
+      return report;
+    },
+    { pollMs: 5, timeoutMs: 20_000 },
+  );
 }
 
 export async function reserveSpaceUnderLock(

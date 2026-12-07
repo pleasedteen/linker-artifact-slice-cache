@@ -20,13 +20,21 @@ It provides:
 - Partial segment eviction for one artifact while its other segments remain
   independently readable.
 - Eviction order: never successfully read segments first, then segments with
-  the oldest successful-read time.
+  the oldest successful-read time. Heat is recorded only after every covered
+  page verifies, access write-backs merge monotonically (a late older read can
+  never regress a newer success time), and one cross-segment read's heat is
+  committed as a locked batch so reclamation sees it all-or-nothing.
+- Generation-fenced access records: every committed segment instance has a
+  unique generation, so a late write-back from a segment that was reclaimed and
+  re-published can never mark the restored segment hot.
 - Capacity accounting that includes committed data and live staging
   reservations; metadata is counted separately and excluded from the data cap.
-- Cross-process locks, atomic metadata replacement, SIGSTOP concurrency
+- Cross-process locks (including a dedicated access-record lock shared by heat
+  batches and reclamation), atomic metadata replacement, SIGSTOP concurrency
   resilience, and SIGKILL recovery without reading artifact contents.
 - A CLI, a programmatic API, an optional HTTP front door, fixtures, a dual
-  process demo, and a fast Node test suite.
+  process demo, and a fast Node test suite (20 tests, including deterministic
+  interleaved write-back and access-record write-failure reproductions).
 
 ## Requirements
 
@@ -51,11 +59,22 @@ This runs:
 node --test --test-reporter=spec test/*.test.ts
 ```
 
-The suite contains nine tests and normally finishes in about 1–2 seconds in this
-environment; the complete command is well under the requested 80 seconds. A
-recent successful run ended with:
+The suite contains twenty tests and normally finishes in about 2–3 seconds in
+this environment; the complete command is well under the requested 80 seconds.
+A recent successful run ended with:
 
 ```text
+✔ access merge is monotonic: a late older read cannot overwrite a newer success time
+✔ interleaved batch write-backs converge on the newest successful-read time
+✔ concurrent read write-backs are serialized and never lose or regress heat
+✔ cross-segment heat is visible to reclamation as one batch during interleaved eviction
+✔ failed verification returns no bytes and preserves all existing segment heat
+✔ access record write failure leaves prior heat intact and reclamation uses persisted records
+✔ filesystem access-record write failure is contained and reads still serve bytes
+✔ reclaimed-and-restored segments are not heated by late old reads
+✔ reopening the directory preserves never-read-first then oldest-success order
+✔ concurrent reclamation and reads keep unrelated hot intervals readable and reclaim cold segments
+✔ concurrent CLI processes interleave access write-backs and reclamation observes the records
 ✔ put commits a complete artifact and small ranges verify with bounded artifact reads
 ✔ callers distinguish miss, invalid range, checksum failure, and capacity exhaustion
 ✔ segments are reclaimed independently in never-read then oldest-success order
@@ -66,10 +85,19 @@ recent successful run ended with:
 ✔ SIGKILL reclaims unpublished staging without reading artifact contents and keeps committed segments
 ✔ optional HTTP server exposes put-path and verified range reads
 
-ℹ tests 9
-ℹ pass 9
+ℹ tests 20
+ℹ pass 20
 ℹ fail 0
 ```
+
+The eleven `test/access-tracking.test.ts` cases reproduce the heat-tracking
+edge cases directly: scripted and real concurrent interleaved write-backs
+(including 32 overlapping `readRange` calls and eight concurrent CLI
+processes), a gated cross-segment batch racing reclamation, checksum/read
+failures leaving heat untouched, injected and filesystem-level access-record
+write failures, generation fencing across eviction and re-publication,
+ordering after reopening the directory, and concurrent reads during eviction
+with assertions on the segments actually reclaimed.
 
 Type checking is optional:
 
@@ -309,9 +337,10 @@ const evictionReport = await cache.evict(128 * 1024);
 │       └── 000000.meta.json
 ├── state/
 │   ├── reservations/<upload-id>.json         # Capacity reservation + owner
-│   └── access/<fingerprint>/<seq>.json       # Last successful read time/count
+│   └── access/<fingerprint>/<seq>.json       # Generation-fenced last successful read time/count
 └── locks/
-    └── capacity.lock                         # O_EXCL cross-process mutex + owner
+    ├── capacity.lock                         # O_EXCL cross-process mutex + owner
+    └── access.lock                           # Serializes heat batches vs. reclamation scans
 ```
 
 Only `*.dat` artifact/staging payload files count toward `capacityBytes`.
@@ -384,6 +413,49 @@ The manifest intentionally remains as the segment index; a later read of an
 evicted sequence receives `CACHE_MISS`, while reads of surviving sequences
 continue normally.
 
+#### Successful-read heat and concurrent write-backs
+
+Heat is derived **only** from reads that finished every page verification and
+assembled the exact output buffer. A miss, an invalid range, an aborted read,
+or a checksum failure throws before any access record is touched, so every
+covered segment keeps its previous heat. A checksum failure also means the
+caller receives no bytes at all.
+
+The access-record path (`src/access.ts`) enforces four rules:
+
+1. **Monotonic merge.** Each record keeps `lastReadAt = max(previous, new)`.
+   Concurrent read completions write back asynchronously and may land out of
+   order; an earlier successful read can never overwrite a newer success time,
+   and each recorded success increments `readCount` exactly once because the
+   read-modify-write is serialized.
+2. **Whole-batch visibility for cross-segment reads.** One `readRange` that
+   spans several segments builds one batch of updates and commits it inside
+   the cross-process `access.lock`. Reclamation scans candidates and deletes
+   segments under the same lock, so it observes either the complete previous
+   heat state or the complete new batch — never a mix where some segments of a
+   cross-segment read look hot and others cold.
+3. **Generation fencing.** Every segment meta carries a random `generation`
+   minted at publication; re-publishing after eviction mints new generations
+   for all segments. A write-back is accepted only when its read's generation
+   matches the meta currently on disk; a late old read for a reclaimed-and-
+   restored segment is discarded. Reclamation ordering additionally ignores
+   any access record whose generation does not match the current meta, and
+   `recover()` prunes such stale records when a directory is reopened. The
+   restored instance therefore stays in the never-successfully-read group
+   until a fresh read succeeds.
+4. **Bookkeeping failures are contained.** Each record is written via an
+   atomic temp-file-plus-rename, so a failed write (injected fault,
+   `EACCES`, I/O error) leaves the previous record intact and is reported to
+   the optional `accessHooks.onWriteError` observer. The verified range bytes
+   are still returned; reclamation simply orders by the records that did
+   persist. Data reads never take the capacity lock, and the short access
+   critical sections do not block unrelated intervals from being verified and
+   served.
+
+After reopening a directory, the same ordering is reconstructed purely from
+the on-disk metas and generation-matched access records: never-read segments
+first (fingerprint/sequence tie-break), then oldest `lastReadAt`.
+
 If all eligible segments are reclaimed and the request still cannot fit, the
 operation throws `CapacityExceededError` with capacity, usage, deficit, and
 eviction details.
@@ -413,7 +485,8 @@ The process tests spawn real child Node processes and use real `SIGSTOP` and
 
 ```text
 src/
-  cache.ts        # ArtifactCache API, range verification, commit, access times
+  cache.ts        # ArtifactCache API, range verification, commit, read heat batches
+  access.ts       # Generation-fenced monotonic access-record batches and merge
   cli.ts          # init/put/get/stats/recover/evict/serve commands
   server.ts       # Optional HTTP API
   capacity.ts     # Usage accounting and eviction ordering
@@ -425,10 +498,12 @@ src/
   errors.ts       # Distinct cache error codes
   util.ts         # Hashing, atomic JSON, process liveness, filesystem helpers
 test/
-  cache.test.ts       # Core correctness, errors, amplification, eviction
-  cli.test.ts         # CLI and concurrent OS-process invocation
-  process.test.ts     # SIGSTOP/SIGKILL multi-process scenarios
-  server.test.ts      # Optional HTTP server
+  cache.test.ts           # Core correctness, errors, amplification, eviction
+  access-tracking.test.ts # Interleaved write-backs, batch visibility, write faults,
+                          # generation fencing, reopen ordering, concurrent reclaim
+  cli.test.ts             # CLI and concurrent OS-process invocation
+  process.test.ts         # SIGSTOP/SIGKILL multi-process scenarios
+  server.test.ts          # Optional HTTP server
   helpers/            # Slow writer fixture process and patterns
 scripts/
   make-fixtures.ts    # Deterministic fixture generator

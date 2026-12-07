@@ -1,6 +1,7 @@
 import { mkdir, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { CachePaths } from './paths.ts';
+import { segmentGeneration } from './access.ts';
 import {
   directorySizeBytes,
   isProcessAlive,
@@ -9,7 +10,7 @@ import {
   readJsonFile,
   removePathIfExists,
 } from './util.ts';
-import type { RecoveryReport, ReservationRecord } from './types.ts';
+import type { AccessRecord, RecoveryReport, ReservationRecord, SegmentMeta } from './types.ts';
 
 const HEX_FINGERPRINT = /^[a-f0-9]{64}$/;
 
@@ -26,6 +27,7 @@ export async function recoverUnderLock(paths: CachePaths): Promise<RecoveryRepor
     removedArtifactDirectories: [],
     removedOrphanStagingDirectories: [],
     removedOrphanSegmentMetadata: [],
+    removedStaleAccessRecords: [],
     bytesReclaimed: 0,
   };
 
@@ -84,6 +86,9 @@ export async function recoverUnderLock(paths: CachePaths): Promise<RecoveryRepor
   }
 
   // 4. Remove sidecar metadata left behind if eviction/crash removed .dat first.
+  //    Also drop access records that belong to a previous segment instance
+  //    (evicted and re-published with a new generation): a late old read's
+  //    heat must not survive a directory reopen and mark the restored segment.
   for (const fingerprint of await listDirectories(paths.artifactsDir)) {
     if (!HEX_FINGERPRINT.test(fingerprint)) continue;
     const segmentDir = paths.segmentsDir(fingerprint);
@@ -95,10 +100,24 @@ export async function recoverUnderLock(paths: CachePaths): Promise<RecoveryRepor
       const dataExists = await stat(paths.segmentDataFile(fingerprint, seq))
         .then(() => true)
         .catch(() => false);
+      const metaPath = path.join(segmentDir, metaFileName);
       if (!dataExists) {
-        await removePathIfExists(path.join(segmentDir, metaFileName));
+        await removePathIfExists(metaPath);
         await removePathIfExists(paths.accessFile(fingerprint, seq));
         report.removedOrphanSegmentMetadata.push(`${fingerprint}:${seq}`);
+        continue;
+      }
+
+      const meta = await readJsonFile<SegmentMeta>(metaPath).catch(() => null);
+      const accessPath = paths.accessFile(fingerprint, seq);
+      const access = await readJsonFile<AccessRecord>(accessPath).catch(() => null);
+      if (meta && access) {
+        const currentGeneration = segmentGeneration(meta);
+        const recordGeneration = access.generation ?? null;
+        if (recordGeneration !== currentGeneration) {
+          await removePathIfExists(accessPath);
+          report.removedStaleAccessRecords.push(`${fingerprint}:${seq}`);
+        }
       }
     }
   }

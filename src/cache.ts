@@ -11,6 +11,11 @@ import {
 } from './capacity.ts';
 import { resolveSource, writeStagedArtifact, type ResolvedSource } from './upload.ts';
 import {
+  commitAccessBatch,
+  segmentGeneration,
+  type AccessUpdate,
+} from './access.ts';
+import {
   assertFingerprint,
   assertNonNegativeInteger,
   constantTimeHexEqual,
@@ -34,7 +39,6 @@ import {
   DEFAULT_CAPACITY_BYTES,
   PAGE_SIZE,
   SEGMENT_SIZE,
-  type AccessRecord,
   type CacheConfig,
   type CacheUsage,
   type EvictionReport,
@@ -432,9 +436,16 @@ export class ArtifactCache {
         }
       }
 
-      await this.touchAccess(
+      // Heat is recorded only after every covered page has verified and the
+      // exact output buffer is assembled. The whole cross-segment batch is
+      // committed together under the access lock (see access.ts), so a failed
+      // verification above never touches any segment's heat.
+      const readAt = Date.now();
+      await this.recordReadHeat(
         fingerprint,
-        covers.map((cover) => cover.seq),
+        covers,
+        readAt,
+        options.accessHooks,
       );
       return output;
     } finally {
@@ -444,23 +455,37 @@ export class ArtifactCache {
     }
   }
 
-  private async touchAccess(fingerprint: string, seqs: number[]): Promise<void> {
-    const now = Date.now();
-    await Promise.all(
-      seqs.map(async (seq) => {
-        const accessFile = this.paths.accessFile(fingerprint, seq);
-        const previous = await readJsonFile<AccessRecord>(accessFile);
-        const record: AccessRecord = {
-          version: 1,
-          fingerprint,
-          seq,
-          lastReadAt: now,
-          lastReadIso: new Date(now).toISOString(),
-          readCount: (previous?.readCount ?? 0) + 1,
-        };
-        await writeJsonAtomic(accessFile, record);
-      }),
-    );
+  /**
+   * Write the successful-read heat for every segment covered by one read as a
+   * single generation-fenced, monotonic batch. Bookkeeping failures are
+   * reported through the hooks (and collected by the batch writer) but never
+   * revoke the bytes that were already verified and returned.
+   */
+  private async recordReadHeat(
+    fingerprint: string,
+    covers: SegmentCoverage[],
+    readAt: number,
+    hooks?: ReadRangeOptions['accessHooks'],
+  ): Promise<void> {
+    const updates: AccessUpdate[] = covers.map((cover) => ({
+      fingerprint,
+      seq: cover.seq,
+      generation: segmentGeneration(cover.meta),
+      readAt,
+    }));
+    try {
+      await commitAccessBatch(this.paths, updates, hooks);
+    } catch (error) {
+      hooks?.onWriteError?.({
+        fingerprint,
+        seq: -1,
+        generation: '',
+        readAt,
+        index: 0,
+        count: updates.length,
+        error,
+      });
+    }
   }
 
   private async commitUpload(input: CommitInput): Promise<Omit<PutArtifactResult, 'uploadId'>> {

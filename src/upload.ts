@@ -4,6 +4,7 @@ import type { Readable } from 'node:stream';
 import { createReadStream } from 'node:fs';
 import { CachePaths } from './paths.ts';
 import {
+  randomId,
   sha256Hex,
   writeJsonAtomic,
 } from './util.ts';
@@ -117,6 +118,10 @@ export async function writeStagedArtifact(
       sha256: segmentSha,
       pagesRoot,
       pages,
+      // Fresh instance identity for every staging/publication attempt; access
+      // records are fenced against it so stale late write-backs cannot heat
+      // a segment that was reclaimed and re-published.
+      generation: randomId(),
       createdAt: new Date().toISOString(),
     };
 
